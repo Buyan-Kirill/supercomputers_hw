@@ -16,6 +16,9 @@ double functional_value(const DiscreteProblem &problem, const std::vector<double
     long double sum = 0.;
     int M = grid.x_intervals();
     int N = grid.y_intervals();
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(+:sum)
+#endif
     for (int j = 1; j < N; j++) {
         for (int i = 1; i < M; i++) {
             std::size_t node = grid.index(i, j);
@@ -93,6 +96,9 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
         double step_squared = 0.;
         double residual_squared = 0.;
 
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) reduction(+:step_squared,residual_squared)
+#endif
         for (int j = 1; j < N; j++) {
             for (int i = 1; i < M; i++) {
                 std::size_t node = grid.index(i, j);
@@ -153,6 +159,9 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
             break;
         }
         double beta = next_residual_product / residual_product;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
         for (int j = 1; j < N; j++) {
             for (int i = 1; i < M; i++) {
                 std::size_t node = grid.index(i, j);

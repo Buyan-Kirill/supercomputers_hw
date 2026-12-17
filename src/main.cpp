@@ -25,18 +25,17 @@ int parse_intervals(const std::string &text)
 void print_help(const char *program)
 {
     std::cout << "Использование: " << program << " M N\n"
-              << R"(
-M и N — числа интервалов по x и y, оба не меньше 2.
-
-Пример запуска:
-  ./build/original/poisson 20 20
-
+              << "\nM и N — числа интервалов по x и y, оба не меньше 2.\n"
+              << "\nПример запуска:\n  " << program << " 20 20\n";
+#ifdef _OPENMP
+    std::cout << "Число потоков задаётся через OMP_NUM_THREADS.\n";
+#endif
+    std::cout << R"(
 Вывод:
   relative_residual — относительная невязка системы
   max_error         — максимальная ошибка относительно эталона внутри эллипса
   iterations        — число итераций
-  seconds           — время решения системы в секундах, без построения
-                      системы и сравнения с эталоном
+  seconds           — время построения сетки, сборки и решения системы в секундах
 )";
 }
 }
@@ -55,11 +54,11 @@ int main(int argc, char *argv[])
     try {
         int M = parse_intervals(argv[1]);
         int N = parse_intervals(argv[2]);
+        auto start = std::chrono::steady_clock::now();
         Grid grid({-1.05, 1.05, -0.525, 0.525}, M, N);
         DiscreteProblem problem(grid, Ellipse(1., 0.5));
         std::vector<double> solution(grid.node_count(), 0.);
         SolverOptions options{1.e-10, static_cast<std::size_t>(M - 1) * (N - 1)};
-        auto start = std::chrono::steady_clock::now();
         SolverResult result = solve_cg(problem, solution, options);
         double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         if (result.status != SolverStatus::step_tolerance && result.status != SolverStatus::zero_residual) {

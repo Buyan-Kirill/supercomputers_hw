@@ -32,6 +32,9 @@ DiscreteProblem::DiscreteProblem(const Grid &grid, const Ellipse &ellipse)
     double epsilon = h * h;
     double penalty = 1. / (epsilon * epsilon);
 
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int j = 1; j < N; j++) {
         for (int i = 1; i < M; i++) {
             std::size_t node = grid.index(i, j);
@@ -94,6 +97,9 @@ void DiscreteProblem::apply_operator(const std::vector<double> &values,
     std::size_t row_size = static_cast<std::size_t>(M) + 1;
     zero_boundary(result);
 
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int j = 1; j < N; j++) {
         for (int i = 1; i < M; i++) {
             std::size_t node = grid.index(i, j);
@@ -110,6 +116,9 @@ void DiscreteProblem::apply_preconditioner(const std::vector<double> &residual,
     zero_boundary(result);
     int M = grid.x_intervals();
     int N = grid.y_intervals();
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int j = 1; j < N; j++) {
         for (int i = 1; i < M; i++) {
             std::size_t node = grid.index(i, j);
