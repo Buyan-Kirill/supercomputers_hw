@@ -1,0 +1,172 @@
+#include "cg.h"
+#include "vector_ops.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace
+{
+double functional_value(const DiscreteProblem &problem, const std::vector<double> &solution,
+                         const std::vector<double> &residual)
+{
+    const Grid &grid = problem.get_grid();
+    const std::vector<double> &rhs = problem.right_hand_side();
+    long double sum = 0.;
+    int M = grid.x_intervals();
+    int N = grid.y_intervals();
+    for (int j = 1; j < N; j++) {
+        for (int i = 1; i < M; i++) {
+            std::size_t node = grid.index(i, j);
+            sum += (static_cast<long double>(rhs[node]) + residual[node]) * solution[node];
+        }
+    }
+    return static_cast<double>(-0.5L * grid.x_step() * grid.y_step() * sum);
+}
+}
+
+SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solution,
+                      const SolverOptions &options)
+{
+    const Grid &grid = problem.get_grid();
+    if (solution.size() != grid.node_count()) {
+        throw std::invalid_argument("Solution size must match the grid");
+    }
+    if (!std::isfinite(options.step_tolerance) || options.step_tolerance <= 0.
+        || options.max_iterations == 0) {
+        throw std::invalid_argument("Solver tolerance and iteration limit must be positive");
+    }
+
+    int M = grid.x_intervals();
+    int N = grid.y_intervals();
+    std::size_t unknown_count = static_cast<std::size_t>(M - 1) * (N - 1);
+    std::size_t max_iterations = std::min(options.max_iterations, unknown_count);
+    const std::vector<double> &rhs = problem.right_hand_side();
+    std::vector<double> residual(grid.node_count(), 0.);
+    std::vector<double> preconditioned_residual(grid.node_count(), 0.);
+    std::vector<double> direction(grid.node_count(), 0.);
+    std::vector<double> operator_result(grid.node_count(), 0.);
+    std::vector<double> trial_solution(grid.node_count(), 0.);
+
+    auto compute_residual = [&]() {
+        problem.apply_operator(solution, operator_result);
+        for (int j = 1; j < N; j++) {
+            for (int i = 1; i < M; i++) {
+                std::size_t node = grid.index(i, j);
+                residual[node] = rhs[node] - operator_result[node];
+            }
+        }
+    };
+    auto restart_direction = [&]() {
+        problem.apply_preconditioner(residual, preconditioned_residual);
+        direction = preconditioned_residual;
+        return dot_product(grid, residual, preconditioned_residual);
+    };
+
+    compute_residual();
+    SolverResult result{0, 0., norm(grid, residual), SolverStatus::iteration_limit,
+                        0, functional_value(problem, solution, residual)};
+    if (!std::isfinite(result.residual_norm) || !std::isfinite(result.functional_value)) {
+        result.status = SolverStatus::numerical_breakdown;
+        return result;
+    }
+    if (result.residual_norm == 0.) {
+        result.status = SolverStatus::zero_residual;
+        return result;
+    }
+
+    double residual_product = restart_direction();
+    if (!std::isfinite(residual_product) || residual_product <= 0.) {
+        result.status = SolverStatus::numerical_breakdown;
+        return result;
+    }
+
+    for (std::size_t iteration = 1; iteration <= max_iterations; iteration++) {
+        problem.apply_operator(direction, operator_result);
+        double direction_product = dot_product(grid, direction, operator_result);
+        if (!std::isfinite(direction_product) || direction_product <= 0.) {
+            result.status = SolverStatus::numerical_breakdown;
+            break;
+        }
+        double alpha = residual_product / direction_product;
+        double step_squared = 0.;
+        double residual_squared = 0.;
+
+        for (int j = 1; j < N; j++) {
+            for (int i = 1; i < M; i++) {
+                std::size_t node = grid.index(i, j);
+                trial_solution[node] = solution[node] + alpha * direction[node];
+                residual[node] -= alpha * operator_result[node];
+                double difference = trial_solution[node] - solution[node];
+                step_squared += difference * difference;
+                residual_squared += residual[node] * residual[node];
+            }
+        }
+
+        result.iterations = iteration;
+        double step_norm = std::sqrt(grid.x_step() * grid.y_step() * step_squared);
+        double trial_functional = functional_value(problem, trial_solution, residual);
+        if (!std::isfinite(step_norm) || !std::isfinite(residual_squared)
+            || !std::isfinite(trial_functional)) {
+            result.status = SolverStatus::numerical_breakdown;
+            break;
+        }
+
+        double roundoff = 64. * std::numeric_limits<double>::epsilon()
+                        * std::max(1., std::abs(result.functional_value));
+        if (trial_functional > result.functional_value + roundoff) {
+            result.restarts++;
+            compute_residual();
+            result.functional_value = functional_value(problem, solution, residual);
+            if (norm(grid, residual) == 0.) {
+                result.status = SolverStatus::zero_residual;
+                break;
+            }
+            residual_product = restart_direction();
+            if (!std::isfinite(residual_product) || residual_product <= 0.) {
+                result.status = SolverStatus::numerical_breakdown;
+                break;
+            }
+            continue;
+        }
+
+        solution.swap(trial_solution);
+        result.functional_value = trial_functional;
+        result.step_norm = step_norm;
+        if (result.step_norm < options.step_tolerance) {
+            result.status = SolverStatus::step_tolerance;
+            break;
+        }
+        if (residual_squared == 0.) {
+            result.status = SolverStatus::zero_residual;
+            break;
+        }
+        if (iteration == max_iterations) {
+            break;
+        }
+
+        problem.apply_preconditioner(residual, preconditioned_residual);
+        double next_residual_product = dot_product(grid, residual, preconditioned_residual);
+        if (!std::isfinite(next_residual_product) || next_residual_product <= 0.) {
+            result.status = SolverStatus::numerical_breakdown;
+            break;
+        }
+        double beta = next_residual_product / residual_product;
+        for (int j = 1; j < N; j++) {
+            for (int i = 1; i < M; i++) {
+                std::size_t node = grid.index(i, j);
+                direction[node] = preconditioned_residual[node] + beta * direction[node];
+            }
+        }
+        residual_product = next_residual_product;
+    }
+
+    compute_residual();
+    result.residual_norm = norm(grid, residual);
+    result.functional_value = functional_value(problem, solution, residual);
+    if (!std::isfinite(result.residual_norm) || !std::isfinite(result.functional_value)) {
+        result.status = SolverStatus::numerical_breakdown;
+    }
+    return result;
+}
