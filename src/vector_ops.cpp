@@ -1,25 +1,52 @@
 #include "vector_ops.h"
+#include "problem.h"
 
 #include <cmath>
 
-double dot_product(const Grid &grid, const std::vector<double> &x, const std::vector<double> &y)
+namespace
+{
+double local_dot_product(const Block &block, const std::vector<double> &x,
+                         const std::vector<double> &y)
 {
     double sum = 0.;
-    int M = grid.x_intervals();
-    int N = grid.y_intervals();
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) reduction(+:sum)
 #endif
-    for (int j = 1; j < N; j++) {
-        for (int i = 1; i < M; i++) {
-            std::size_t node = grid.index(i, j);
+    for (int j = 1; j <= block.ny; j++) {
+        for (int i = 1; i <= block.nx; i++) {
+            std::size_t node = block.index(i, j);
             sum += x[node] * y[node];
         }
     }
-    return grid.x_step() * grid.y_step() * sum;
+    return sum;
+}
+}
+
+double dot_product(const Grid &grid, const std::vector<double> &x, const std::vector<double> &y)
+{
+    return grid.x_step() * grid.y_step() * local_dot_product(grid.interior_block(), x, y);
 }
 
 double norm(const Grid &grid, const std::vector<double> &values)
 {
     return std::sqrt(dot_product(grid, values, values));
+}
+
+double dot_product(const DiscreteProblem &problem, const std::vector<double> &x,
+                   const std::vector<double> &y)
+{
+    double sum = local_dot_product(problem.local_block(), x, y);
+#ifdef USE_MPI
+    MPI_Comm cart = problem.communicator();
+    if (cart != MPI_COMM_NULL) {
+        MPI_Allreduce(MPI_IN_PLACE, &sum, 1, MPI_DOUBLE, MPI_SUM, cart);
+    }
+#endif
+    const Grid &grid = problem.get_grid();
+    return grid.x_step() * grid.y_step() * sum;
+}
+
+double norm(const DiscreteProblem &problem, const std::vector<double> &values)
+{
+    return std::sqrt(dot_product(problem, values, values));
 }

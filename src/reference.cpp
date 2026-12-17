@@ -5,7 +5,7 @@
 #include <cmath>
 #include <complex>
 
-double max_error(const Grid &grid, const std::vector<double> &solution)
+double max_error(const Grid &grid, const Block &block, const std::vector<double> &solution)
 {
     const int degree = 20;
     const int samples = 1024;
@@ -28,10 +28,10 @@ double max_error(const Grid &grid, const std::vector<double> &solution)
     }
 
     double error = 0.;
-    for (int j = 1; j < grid.y_intervals(); j++) {
-        for (int i = 1; i < grid.x_intervals(); i++) {
-            double x = grid.x(i);
-            double y = grid.y(j);
+    for (int j = 1; j <= block.ny; j++) {
+        for (int i = 1; i <= block.nx; i++) {
+            double x = grid.x(block.first_i + (i - 1));
+            double y = grid.y(block.first_j + (j - 1));
             if (x * x + 4. * y * y >= 1.) {
                 continue;
             }
@@ -44,8 +44,13 @@ double max_error(const Grid &grid, const std::vector<double> &solution)
                 previous = current;
                 current = next;
             }
-            error = std::max(error, std::abs(solution[grid.index(i, j)] - value));
+            error = std::max(error, std::abs(solution[block.index(i, j)] - value));
         }
     }
     return error;
+}
+
+double max_error(const Grid &grid, const std::vector<double> &solution)
+{
+    return max_error(grid, grid.interior_block(), solution);
 }

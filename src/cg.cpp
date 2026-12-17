@@ -14,17 +14,22 @@ double functional_value(const DiscreteProblem &problem, const std::vector<double
     const Grid &grid = problem.get_grid();
     const std::vector<double> &rhs = problem.right_hand_side();
     long double sum = 0.;
-    int M = grid.x_intervals();
-    int N = grid.y_intervals();
+    const Block &block = problem.local_block();
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) reduction(+:sum)
 #endif
-    for (int j = 1; j < N; j++) {
-        for (int i = 1; i < M; i++) {
-            std::size_t node = grid.index(i, j);
+    for (int j = 1; j <= block.ny; j++) {
+        for (int i = 1; i <= block.nx; i++) {
+            std::size_t node = block.index(i, j);
             sum += (static_cast<long double>(rhs[node]) + residual[node]) * solution[node];
         }
     }
+#ifdef USE_MPI
+    MPI_Comm cart = problem.communicator();
+    if (cart != MPI_COMM_NULL) {
+        MPI_Allreduce(MPI_IN_PLACE, &sum, 1, MPI_LONG_DOUBLE, MPI_SUM, cart);
+    }
+#endif
     return static_cast<double>(-0.5L * grid.x_step() * grid.y_step() * sum);
 }
 }
@@ -33,8 +38,9 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
                       const SolverOptions &options)
 {
     const Grid &grid = problem.get_grid();
-    if (solution.size() != grid.node_count()) {
-        throw std::invalid_argument("Solution size must match the grid");
+    const Block &block = problem.local_block();
+    if (solution.size() != block.storage_size()) {
+        throw std::invalid_argument("Solution size must match the local block");
     }
     if (!std::isfinite(options.step_tolerance) || options.step_tolerance <= 0.
         || options.max_iterations == 0) {
@@ -46,17 +52,17 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
     std::size_t unknown_count = static_cast<std::size_t>(M - 1) * (N - 1);
     std::size_t max_iterations = std::min(options.max_iterations, unknown_count);
     const std::vector<double> &rhs = problem.right_hand_side();
-    std::vector<double> residual(grid.node_count(), 0.);
-    std::vector<double> preconditioned_residual(grid.node_count(), 0.);
-    std::vector<double> direction(grid.node_count(), 0.);
-    std::vector<double> operator_result(grid.node_count(), 0.);
-    std::vector<double> trial_solution(grid.node_count(), 0.);
+    std::vector<double> residual(block.storage_size(), 0.);
+    std::vector<double> preconditioned_residual(block.storage_size(), 0.);
+    std::vector<double> direction(block.storage_size(), 0.);
+    std::vector<double> operator_result(block.storage_size(), 0.);
+    std::vector<double> trial_solution(block.storage_size(), 0.);
 
     auto compute_residual = [&]() {
         problem.apply_operator(solution, operator_result);
-        for (int j = 1; j < N; j++) {
-            for (int i = 1; i < M; i++) {
-                std::size_t node = grid.index(i, j);
+        for (int j = 1; j <= block.ny; j++) {
+            for (int i = 1; i <= block.nx; i++) {
+                std::size_t node = block.index(i, j);
                 residual[node] = rhs[node] - operator_result[node];
             }
         }
@@ -64,11 +70,11 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
     auto restart_direction = [&]() {
         problem.apply_preconditioner(residual, preconditioned_residual);
         direction = preconditioned_residual;
-        return dot_product(grid, residual, preconditioned_residual);
+        return dot_product(problem, residual, preconditioned_residual);
     };
 
     compute_residual();
-    SolverResult result{0, 0., norm(grid, residual), SolverStatus::iteration_limit,
+    SolverResult result{0, 0., norm(problem, residual), SolverStatus::iteration_limit,
                         0, functional_value(problem, solution, residual)};
     if (!std::isfinite(result.residual_norm) || !std::isfinite(result.functional_value)) {
         result.status = SolverStatus::numerical_breakdown;
@@ -87,7 +93,7 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
 
     for (std::size_t iteration = 1; iteration <= max_iterations; iteration++) {
         problem.apply_operator(direction, operator_result);
-        double direction_product = dot_product(grid, direction, operator_result);
+        double direction_product = dot_product(problem, direction, operator_result);
         if (!std::isfinite(direction_product) || direction_product <= 0.) {
             result.status = SolverStatus::numerical_breakdown;
             break;
@@ -99,9 +105,9 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static) reduction(+:step_squared,residual_squared)
 #endif
-        for (int j = 1; j < N; j++) {
-            for (int i = 1; i < M; i++) {
-                std::size_t node = grid.index(i, j);
+        for (int j = 1; j <= block.ny; j++) {
+            for (int i = 1; i <= block.nx; i++) {
+                std::size_t node = block.index(i, j);
                 trial_solution[node] = solution[node] + alpha * direction[node];
                 residual[node] -= alpha * operator_result[node];
                 double difference = trial_solution[node] - solution[node];
@@ -110,6 +116,15 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
             }
         }
 
+#ifdef USE_MPI
+        MPI_Comm cart = problem.communicator();
+        if (cart != MPI_COMM_NULL) {
+            double sums[2] = {step_squared, residual_squared};
+            MPI_Allreduce(MPI_IN_PLACE, sums, 2, MPI_DOUBLE, MPI_SUM, cart);
+            step_squared = sums[0];
+            residual_squared = sums[1];
+        }
+#endif
         result.iterations = iteration;
         double step_norm = std::sqrt(grid.x_step() * grid.y_step() * step_squared);
         double trial_functional = functional_value(problem, trial_solution, residual);
@@ -125,7 +140,7 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
             result.restarts++;
             compute_residual();
             result.functional_value = functional_value(problem, solution, residual);
-            if (norm(grid, residual) == 0.) {
+            if (norm(problem, residual) == 0.) {
                 result.status = SolverStatus::zero_residual;
                 break;
             }
@@ -153,7 +168,7 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
         }
 
         problem.apply_preconditioner(residual, preconditioned_residual);
-        double next_residual_product = dot_product(grid, residual, preconditioned_residual);
+        double next_residual_product = dot_product(problem, residual, preconditioned_residual);
         if (!std::isfinite(next_residual_product) || next_residual_product <= 0.) {
             result.status = SolverStatus::numerical_breakdown;
             break;
@@ -162,9 +177,9 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static)
 #endif
-        for (int j = 1; j < N; j++) {
-            for (int i = 1; i < M; i++) {
-                std::size_t node = grid.index(i, j);
+        for (int j = 1; j <= block.ny; j++) {
+            for (int i = 1; i <= block.nx; i++) {
+                std::size_t node = block.index(i, j);
                 direction[node] = preconditioned_residual[node] + beta * direction[node];
             }
         }
@@ -172,7 +187,7 @@ SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solut
     }
 
     compute_residual();
-    result.residual_norm = norm(grid, residual);
+    result.residual_norm = norm(problem, residual);
     result.functional_value = functional_value(problem, solution, residual);
     if (!std::isfinite(result.residual_norm) || !std::isfinite(result.functional_value)) {
         result.status = SolverStatus::numerical_breakdown;

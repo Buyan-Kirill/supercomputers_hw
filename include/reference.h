@@ -6,5 +6,6 @@
 #include <vector>
 
 double max_error(const Grid &grid, const std::vector<double> &solution);
+double max_error(const Grid &grid, const Block &block, const std::vector<double> &solution);
 
 #endif
