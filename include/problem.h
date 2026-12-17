@@ -24,6 +24,8 @@ public:
     const Block &local_block() const { return block; }
     const std::vector<double> &diagonal() const;
     const std::vector<double> &right_hand_side() const;
+    double horizontal_weight() const { return x_weight; }
+    double vertical_weight() const { return y_weight; }
 
     void apply_operator(std::vector<double> &values, std::vector<double> &result) const;
     void apply_preconditioner(const std::vector<double> &residual, std::vector<double> &result) const;
