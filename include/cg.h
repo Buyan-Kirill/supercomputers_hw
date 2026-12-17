@@ -33,4 +33,9 @@ struct SolverResult
 SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solution,
                       const SolverOptions &options);
 
+#ifdef USE_CUDA
+SolverResult solve_cg_cuda(const DiscreteProblem &problem, std::vector<double> &solution,
+                           const SolverOptions &options);
+#endif
+
 #endif

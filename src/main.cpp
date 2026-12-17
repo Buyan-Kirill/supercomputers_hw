@@ -31,7 +31,9 @@ void print_help(const char *program)
 #ifdef _OPENMP
     std::cout << "OMP_NUM_THREADS=4 ";
 #endif
-#ifdef USE_MPI
+#if defined(USE_CUDA)
+    std::cout << "mpirun -np 1 ";
+#elif defined(USE_MPI)
     std::cout << "mpirun -np 2 ";
 #endif
     std::cout << program << " 20 20\n";
@@ -86,7 +88,11 @@ int run(int argc, char *argv[], int rank
     const Block &block = problem.local_block();
     std::vector<double> solution(block.storage_size(), 0.);
     SolverOptions options{1.e-10, static_cast<std::size_t>(M - 1) * (N - 1)};
+#ifdef USE_CUDA
+    SolverResult result = solve_cg_cuda(problem, solution, options);
+#else
     SolverResult result = solve_cg(problem, solution, options);
+#endif
     double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (result.status != SolverStatus::step_tolerance && result.status != SolverStatus::zero_residual) {
         if (rank == 0) {
