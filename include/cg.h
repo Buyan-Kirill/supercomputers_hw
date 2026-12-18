@@ -28,6 +28,7 @@ struct SolverResult
     SolverStatus status;
     std::size_t restarts;
     double functional_value;
+    double loop_seconds;
 };
 
 SolverResult solve_cg(const DiscreteProblem &problem, std::vector<double> &solution,

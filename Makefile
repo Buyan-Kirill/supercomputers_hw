@@ -9,7 +9,7 @@ ARCH ?= sm_60
 HOST_COMP ?= mpicc
 CUDA_BUILD = build/cuda/$(ARCH)
 SOURCES = $(wildcard src/*.cpp)
-HEADERS = $(wildcard include/*.h) src/cg_impl.h
+HEADERS = $(wildcard include/*.h)
 
 .PHONY: all original openmp mpi hybrid cuda
 

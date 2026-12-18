@@ -8,7 +8,14 @@
 
 ## Сборка и запуск
 
-Нужны Linux или Ubuntu в WSL, GNU Make и `g++` с поддержкой C++11.
+Нужны Linux или Ubuntu в WSL 2, GNU Make и `g++` с поддержкой C++11.
+На Ubuntu, включая WSL, установите инструменты сборки:
+
+```sh
+sudo apt update
+sudo apt install git build-essential
+```
+
 Склонируйте репозиторий и выполните команды из его корневой папки. Если скачали
 ZIP через GitHub, распакуйте его и откройте папку с `Makefile`.
 
@@ -38,7 +45,7 @@ OMP_DYNAMIC=FALSE OMP_NUM_THREADS=4 ./build/openmp/poisson 80 80
 ### MPI и MPI+OpenMP
 
 Для этих сборок нужны `mpicxx` и `mpirun` из одной реализации MPI.
-Пример локального запуска:
+На Ubuntu можно установить MPICH командой `sudo apt install mpich libmpich-dev`.
 
 ```sh
 make mpi hybrid
@@ -54,20 +61,32 @@ OMP_DYNAMIC=FALSE OMP_NUM_THREADS=4 mpirun -np 2 ./build/hybrid/poisson 80 80
 
 ### CUDA+MPI
 
-Нужны MPI, NVIDIA GPU и CUDA Toolkit с поддержкой выбранной архитектуры
-и установленного хост-компилятора.
+Нужны MPI, NVIDIA GPU, драйвер и CUDA Toolkit с поддержкой вашей GPU и
+версии `g++`. Установите Toolkit по инструкции для [Linux](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/)
+или [WSL 2](https://docs.nvidia.com/cuda/wsl-user-guide/). В WSL 2
+драйвер устанавливается в Windows, а Toolkit — в Ubuntu.
+
+`nvidia-smi` покажет модель GPU. Выберите `ARCH` по её
+[вычислительной возможности](https://developer.nvidia.com/cuda/gpus).
+Например, для RTX 3070 Ti это `sm_86`, для Tesla P100 — `sm_60`.
+Укажите фактические пути к Toolkit и каталогу с `libcudart.so`.
 
 ```sh
-make cuda ARCH=sm_60 HOST_COMP=mpicc
-mpirun -np 1 ./build/cuda/sm_60/poisson 80 80
+nvidia-smi
+CUDA_HOME=/usr/local/cuda
+CUDA_LIBDIR="$CUDA_HOME/lib64"
+ARCH=sm_86
+"$CUDA_HOME/bin/nvcc" --version
+make cuda ARCH="$ARCH" CUDA_HOME="$CUDA_HOME" CUDA_LIBDIR="$CUDA_LIBDIR"
+LD_LIBRARY_PATH="$CUDA_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" mpirun -np 1 "./build/cuda/$ARCH/poisson" 80 80
 ```
 
 Используйте по одному MPI-процессу на GPU. Для двух доступных карт
 запустите `mpirun -np 2` с теми же аргументами программы.
-Для `ARCH=sm_35` нужен Toolkit с поддержкой этой архитектуры.
-`CUDA_HOME` по умолчанию равен `/usr/local/cuda`, `CUDA_LIBDIR` —
-`$CUDA_HOME/lib64`. При нестандартном пути к библиотекам добавьте
-`CUDA_LIBDIR` в `LD_LIBRARY_PATH`.
+Для Tesla P100 (`sm_60`) подойдёт CUDA Toolkit 12.x или более ранняя версия
+с поддержкой этой архитектуры, для `sm_35` — 11.x или более ранняя версия.
+Сборка и запуск на одной GPU проверены в Ubuntu 22.04 (WSL 2) с GCC 11,
+MPICH 4.0 и CUDA Toolkit 11.8.
 
 ## Проверочный расчёт
 
@@ -101,6 +120,34 @@ iterations=272
 ./build/original/poisson 80 80
 ```
 
+## Замеры времени
+
+Чтобы узнать, сколько занял каждый этап расчёта, включите подробные замеры.
+
+```sh
+POISSON_TIMING=1 mpirun -np 2 ./build/mpi/poisson 80 80
+```
+
+В конце каждый процесс выводит в `stderr` строку `timing rank=...` со своим
+временем по этапам за весь запуск. Все значения в секундах. Сборка системы
+(`assembly`) входит в подготовку (`setup`), а копирование границ блока
+(`halo_h2d` и `halo_d2h`) входит в общие времена передачи на GPU и обратно
+(`h2d` и `d2h`). `mpi_halo` показывает время обмена границами между процессами.
+В CPU-версиях оно включает упаковку и распаковку границ.
+
+Для расчёта ускорения используйте обычные запуски. Подробные замеры CUDA
+добавляют ожидание завершения операций.
+
+Для пробного расчёта можно передать предел числа итераций третьим аргументом.
+
+```sh
+./build/original/poisson 80 80 10
+```
+
+`solver_status` покажет, сошлось решение или достигнут предел.
+`cg_loop_seconds` покажет время цикла итераций. Для проверки точности
+запускайте с двумя аргументами, чтобы решатель работал до сходимости.
+
 ## Как устроен код
 
 Начните с `main.cpp`. Он читает размеры сетки, создаёт разностную задачу,
@@ -113,8 +160,9 @@ iterations=272
 | [`src/mpi_grid.cpp`](src/mpi_grid.cpp) | Двумерное разбиение сетки на блоки и декартов коммуникатор MPI. |
 | [`src/geometry.cpp`](src/geometry.cpp) | Эллипс, прямоугольник и площадь их пересечения. |
 | [`src/problem.cpp`](src/problem.cpp) | Разностный оператор, правая часть и предобуславливатель Якоби. Перед применением пятиузлового шаблона MPI-процессы обмениваются граничными строками и столбцами блоков. |
-| [`src/cg_impl.h`](src/cg_impl.h) | Общий цикл метода сопряжённых градиентов и критерий остановки. |
+| [`include/cg_impl.h`](include/cg_impl.h) | Общий цикл метода сопряжённых градиентов и критерий остановки. |
 | [`src/cg.cpp`](src/cg.cpp), [`src/cg_cuda.cu`](src/cg_cuda.cu) | Операции решателя на CPU и GPU. |
+| [`include/timing.h`](include/timing.h) | Замеры времени по фазам. |
 | [`src/vector_ops.cpp`](src/vector_ops.cpp) | Скалярное произведение и норма сеточных векторов. |
 | [`src/reference.cpp`](src/reference.cpp) | Эталон по усечённому ряду в эллиптических координатах и максимальная ошибка. |
 | [`include/`](include/) | Объявления классов и функций. |

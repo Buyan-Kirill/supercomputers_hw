@@ -1,5 +1,6 @@
 #include "vector_ops.h"
 #include "problem.h"
+#include "timing.h"
 
 #include <cmath>
 
@@ -8,6 +9,7 @@ namespace
 double local_dot_product(const Block &block, const std::vector<double> &x,
                          const std::vector<double> &y)
 {
+    timing::Timer timer(timing::dot);
     double sum = 0.;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) reduction(+:sum)
@@ -39,6 +41,7 @@ double dot_product(const DiscreteProblem &problem, const std::vector<double> &x,
 #ifdef USE_MPI
     MPI_Comm cart = problem.communicator();
     if (cart != MPI_COMM_NULL) {
+        timing::Timer timer(timing::collective);
         MPI_Allreduce(MPI_IN_PLACE, &sum, 1, MPI_DOUBLE, MPI_SUM, cart);
     }
 #endif
