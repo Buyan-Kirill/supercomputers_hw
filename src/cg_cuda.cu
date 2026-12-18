@@ -1,9 +1,11 @@
 #include "cg_impl.h"
+#include "timing.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstring>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 
@@ -16,12 +18,20 @@ void check_cuda(cudaError_t status, const char *operation)
     }
 }
 
+void wait_for_timed_transfer()
+{
+    if (timing::enabled()) {
+        check_cuda(cudaStreamSynchronize(0), "synchronize CUDA transfer");
+    }
+}
+
 template<class T>
 class DeviceBuffer
 {
 public:
     explicit DeviceBuffer(std::size_t count)
     {
+        timing::Timer timer(timing::gpu_setup);
         check_cuda(cudaMalloc(&data, count * sizeof(T)), "cudaMalloc");
     }
 
@@ -33,6 +43,7 @@ public:
     ~DeviceBuffer()
     {
         if (data) {
+            timing::Timer timer(timing::cleanup);
             cudaFree(data);
         }
     }
@@ -42,6 +53,52 @@ public:
 
 private:
     T *data = nullptr;
+};
+
+class CudaTimer
+{
+public:
+    CudaTimer()
+    {
+        if (timing::enabled()) {
+            timing::Timer timer(timing::gpu_setup);
+            check_cuda(cudaEventCreate(&start), "cudaEventCreate");
+            auto status = cudaEventCreate(&stop);
+            if (status != cudaSuccess) {
+                cudaEventDestroy(start);
+                check_cuda(status, "cudaEventCreate");
+            }
+        }
+    }
+
+    ~CudaTimer()
+    {
+        if (start) {
+            cudaEventDestroy(start);
+            cudaEventDestroy(stop);
+        }
+    }
+
+    template<class Launch>
+    void run(timing::Phase phase, Launch launch) const
+    {
+        if (start) {
+            check_cuda(cudaEventRecord(start), "cudaEventRecord");
+        }
+        launch();
+        check_cuda(cudaGetLastError(), "CUDA kernel launch");
+        if (start) {
+            check_cuda(cudaEventRecord(stop), "cudaEventRecord");
+            check_cuda(cudaEventSynchronize(stop), "cudaEventSynchronize");
+            float milliseconds = 0.f;
+            check_cuda(cudaEventElapsedTime(&milliseconds, start, stop), "cudaEventElapsedTime");
+            timing::times()[phase] += milliseconds * 1.e-3;
+        }
+    }
+
+private:
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
 };
 
 constexpr int warp_size = 32;
@@ -224,15 +281,21 @@ private:
         std::size_t bytes = width * sizeof(double);
         std::size_t pitch = block.stride() * sizeof(double);
         if (destination != MPI_PROC_NULL) {
+            timing::Timer timer(timing::halo_d2h);
             check_cuda(cudaMemcpy2D(send.data(), bytes, edge, pitch, bytes, height,
                                     cudaMemcpyDeviceToHost), "download halo");
         }
-        MPI_Sendrecv(send.data(), width * height, MPI_DOUBLE, destination, tag,
-                     receive.data(), width * height, MPI_DOUBLE, source, tag,
-                     cart, MPI_STATUS_IGNORE);
+        {
+            timing::Timer timer(timing::halo);
+            MPI_Sendrecv(send.data(), width * height, MPI_DOUBLE, destination, tag,
+                         receive.data(), width * height, MPI_DOUBLE, source, tag,
+                         cart, MPI_STATUS_IGNORE);
+        }
         if (source != MPI_PROC_NULL) {
+            timing::Timer timer(timing::halo_h2d);
             check_cuda(cudaMemcpy2D(ghost, pitch, receive.data(), bytes, bytes, height,
                                     cudaMemcpyHostToDevice), "upload halo");
+            wait_for_timed_transfer();
         }
     }
 
@@ -267,21 +330,26 @@ public:
     Vector buffer() const
     {
         Vector values(block.storage_size());
+        timing::Timer timer(timing::gpu_setup);
         check_cuda(cudaMemset(values.get(), 0, bytes()), "initialize CG buffer");
+        wait_for_timed_transfer();
         return values;
     }
 
     void upload_solution(const std::vector<double> &source, Vector &x) const
     {
+        timing::Timer timer(timing::h2d);
         std::size_t first = block.index(1, 1);
         std::size_t pitch = block.stride() * sizeof(double);
         check_cuda(cudaMemcpy2D(x.get() + first, pitch, source.data() + first, pitch,
                                 block.nx * sizeof(double), block.ny, cudaMemcpyHostToDevice),
                    "upload solution");
+        wait_for_timed_transfer();
     }
 
     void download_solution(const Vector &x, std::vector<double> &destination) const
     {
+        timing::Timer timer(timing::d2h);
         check_cuda(cudaMemcpy(destination.data(), x.get(), bytes(), cudaMemcpyDeviceToHost),
                    "download solution");
     }
@@ -289,17 +357,17 @@ public:
     void apply_operator(Vector &x, Vector &out)
     {
         halo.exchange(x.get());
-        launch(ApplyStencil{diagonal.get(), x.get(), out.get(), grid.stride, wx, wy});
+        launch(timing::stencil, ApplyStencil{diagonal.get(), x.get(), out.get(), grid.stride, wx, wy});
     }
 
     void residual(const Vector &Ax, Vector &r) const
     {
-        launch(Residual{rhs.get(), Ax.get(), r.get()});
+        launch(timing::residual, Residual{rhs.get(), Ax.get(), r.get()});
     }
 
     void precondition(const Vector &r, Vector &z) const
     {
-        launch(Jacobi{diagonal.get(), r.get(), z.get()});
+        launch(timing::jacobi, Jacobi{diagonal.get(), r.get(), z.get()});
     }
 
     void copy_direction(const Vector &z, Vector &p) const
@@ -310,19 +378,19 @@ public:
 
     void update_direction(const Vector &z, double beta, Vector &p) const
     {
-        launch(Direction{z.get(), beta, p.get()});
+        launch(timing::direction, Direction{z.get(), beta, p.get()});
     }
 
     double dot(const Vector &a, const Vector &b) const
     {
-        double sum = reduce(DotProduct{a.get(), b.get()}, scalar_partials, scalar_result);
+        double sum = reduce(timing::dot, DotProduct{a.get(), b.get()}, scalar_partials, scalar_result);
         global_sum(&sum, 1);
         return area * sum;
     }
 
     double functional(const Vector &x, const Vector &r) const
     {
-        double sum = reduce(Functional{rhs.get(), x.get(), r.get()},
+        double sum = reduce(timing::functional, Functional{rhs.get(), x.get(), r.get()},
                             scalar_partials, scalar_result);
         global_sum(&sum, 1);
         return -0.5 * area * sum;
@@ -331,7 +399,7 @@ public:
     StepSums trial_step(const Vector &x, const Vector &p, const Vector &Ap, double alpha,
                         Vector &trial, Vector &r) const
     {
-        StepSums local = reduce(TrialStep{x.get(), p.get(), Ap.get(), alpha,
+        StepSums local = reduce(timing::trial, TrialStep{x.get(), p.get(), Ap.get(), alpha,
                                                     trial.get(), r.get()}, pair_partials, pair_result);
         double sums[2] = {local.step, local.residual};
         global_sum(sums, 2);
@@ -343,32 +411,37 @@ private:
 
     void upload(Vector &destination, const std::vector<double> &source) const
     {
+        timing::Timer timer(timing::h2d);
         check_cuda(cudaMemcpy(destination.get(), source.data(), bytes(), cudaMemcpyHostToDevice),
                    "upload CG vector");
+        wait_for_timed_transfer();
     }
 
     void global_sum(double *sums, int count) const
     {
         if (cart != MPI_COMM_NULL) {
+            timing::Timer timer(timing::collective);
             MPI_Allreduce(MPI_IN_PLACE, sums, count, MPI_DOUBLE, MPI_SUM, cart);
         }
     }
 
     template<class Op>
-    void launch(Op op) const
+    void launch(timing::Phase phase, Op op) const
     {
-        for_nodes<<<blocks, threads>>>(grid, op);
-        check_cuda(cudaGetLastError(), "CUDA kernel launch");
+        kernel_timer.run(phase, [&]() { for_nodes<<<blocks, threads>>>(grid, op); });
     }
 
     template<class T, class Op>
-    T reduce(Op op, const DeviceBuffer<T> &partials,
+    T reduce(timing::Phase phase, Op op, const DeviceBuffer<T> &partials,
              const DeviceBuffer<T> &result) const
     {
-        partial_sums<<<blocks, threads>>>(grid, op, partials.get());
-        check_cuda(cudaGetLastError(), "launch partial sums");
-        sum_partials<<<1, warp_size>>>(partials.get(), blocks * threads / warp_size, result.get());
-        check_cuda(cudaGetLastError(), "launch sum of partial results");
+        kernel_timer.run(phase, [&]() {
+            partial_sums<<<blocks, threads>>>(grid, op, partials.get());
+        });
+        kernel_timer.run(timing::reduction, [&]() {
+            sum_partials<<<1, warp_size>>>(partials.get(), blocks * threads / warp_size, result.get());
+        });
+        timing::Timer timer(timing::d2h);
         T sum;
         check_cuda(cudaMemcpy(&sum, result.get(), sizeof(T), cudaMemcpyDeviceToHost),
                    "download CUDA sum");
@@ -383,34 +456,52 @@ private:
     HaloExchange halo;
     Vector diagonal, rhs, scalar_partials, scalar_result;
     DeviceBuffer<StepSums> pair_partials, pair_result;
+    CudaTimer kernel_timer;
 };
 
 void select_cuda_device(MPI_Comm cart)
 {
     MPI_Comm local;
-    MPI_Comm_split_type(cart, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &local);
+    {
+        timing::Timer timer(timing::collective);
+        MPI_Comm_split_type(cart, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &local);
+    }
     int rank, size;
     MPI_Comm_rank(local, &rank);
     MPI_Comm_size(local, &size);
-    int count = 0;
-    check_cuda(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
-    const int device = count == 1 ? 0 : rank;
-    if (device >= count) {
-        throw std::runtime_error("No visible CUDA device for local MPI rank");
-    }
+    int device;
     char bus_id[32] = {};
-    check_cuda(cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), device), "cudaDeviceGetPCIBusId");
+    {
+        timing::Timer timer(timing::gpu_setup);
+        int count = 0;
+        check_cuda(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
+        device = count == 1 ? 0 : rank;
+        if (device >= count) {
+            throw std::runtime_error("No visible CUDA device for local MPI rank");
+        }
+        check_cuda(cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), device), "cudaDeviceGetPCIBusId");
+    }
     std::vector<char> devices(size * sizeof(bus_id));
-    MPI_Allgather(bus_id, sizeof(bus_id), MPI_CHAR,
-                  devices.data(), sizeof(bus_id), MPI_CHAR, local);
-    MPI_Comm_free(&local);
+    {
+        timing::Timer timer(timing::collective);
+        MPI_Allgather(bus_id, sizeof(bus_id), MPI_CHAR,
+                      devices.data(), sizeof(bus_id), MPI_CHAR, local);
+        MPI_Comm_free(&local);
+    }
     for (int i = 0; i < size; i++) {
         if (i != rank && std::strcmp(bus_id, devices.data() + i * sizeof(bus_id)) == 0) {
             throw std::runtime_error("Multiple local MPI ranks selected the same GPU");
         }
     }
-    check_cuda(cudaSetDevice(device), "cudaSetDevice");
-    check_cuda(cudaFree(nullptr), "initialize CUDA device");
+    {
+        timing::Timer timer(timing::gpu_setup);
+        check_cuda(cudaSetDevice(device), "cudaSetDevice");
+        check_cuda(cudaFree(nullptr), "initialize CUDA device");
+    }
+    if (timing::enabled()) {
+        MPI_Comm_rank(cart, &rank);
+        std::cerr << "timing rank=" + std::to_string(rank) + " gpu_pci=" + bus_id + '\n';
+    }
 }
 
 }

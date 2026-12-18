@@ -2,6 +2,7 @@
 #define CG_IMPL_H
 
 #include "cg.h"
+#include "timing.h"
 
 #include <algorithm>
 #include <cmath>
@@ -55,7 +56,7 @@ SolverResult solve_cg_impl(const Grid &grid, Ops &ops, Vector &solution,
 
     compute_residual();
     SolverResult result{0, 0., residual_norm(), SolverStatus::iteration_limit,
-                        0, ops.functional(solution, residual)};
+                        0, ops.functional(solution, residual), 0.};
     if (!std::isfinite(result.residual_norm) || !std::isfinite(result.functional_value)) {
         result.status = SolverStatus::numerical_breakdown;
         return result;
@@ -71,6 +72,7 @@ SolverResult solve_cg_impl(const Grid &grid, Ops &ops, Vector &solution,
         return result;
     }
 
+    auto loop_start = timing::Clock::now();
     for (std::size_t iteration = 1; iteration <= max_iterations; iteration++) {
         ops.apply_operator(direction, operator_result);
         double direction_product = ops.dot(direction, operator_result);
@@ -133,6 +135,7 @@ SolverResult solve_cg_impl(const Grid &grid, Ops &ops, Vector &solution,
         ops.update_direction(preconditioned, beta, direction);
         residual_product = next_residual_product;
     }
+    result.loop_seconds = timing::elapsed(loop_start);
 
     compute_residual();
     result.residual_norm = residual_norm();

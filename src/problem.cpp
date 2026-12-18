@@ -1,4 +1,5 @@
 #include "problem.h"
+#include "timing.h"
 
 #include <algorithm>
 #include <cmath>
@@ -51,6 +52,7 @@ DiscreteProblem::DiscreteProblem(const Grid &grid, const Ellipse &ellipse)
     }
 #endif
 
+    timing::Timer timer(timing::assembly);
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static)
 #endif
@@ -111,6 +113,7 @@ void DiscreteProblem::zero_boundary(std::vector<double> &values) const
 #ifdef USE_MPI
 void DiscreteProblem::exchange_boundary(std::vector<double> &values) const
 {
+    timing::Timer timer(timing::halo);
     auto exchange_row = [&](int send_j, int destination, int receive_j, int source, int tag) {
         double *receive = values.data() + block.index(1, receive_j);
         if (source == MPI_PROC_NULL) {
@@ -156,6 +159,7 @@ void DiscreteProblem::apply_operator(std::vector<double> &values,
     }
 #endif
     zero_boundary(result);
+    timing::Timer timer(timing::stencil);
 
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static)
@@ -174,6 +178,7 @@ void DiscreteProblem::apply_preconditioner(const std::vector<double> &residual,
                                            std::vector<double> &result) const
 {
     zero_boundary(result);
+    timing::Timer timer(timing::jacobi);
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static)
 #endif
